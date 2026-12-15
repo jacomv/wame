@@ -628,6 +628,24 @@ tr:hover td { background: var(--surface-2); }
         </div>
       </label>
     </div>
+    <label class="check-item" style="margin-bottom:1rem">
+      <input type="checkbox" id="webhook-include-own">
+      <div>
+        <div style="font-weight:500" data-i18n="modal.wh.own">Include my own messages</div>
+        <div style="font-size:0.8125rem;color:var(--text-2)" data-i18n="modal.wh.own.desc">Also sends messages written from this account (phone, other devices or the API) with fromMe: true</div>
+      </div>
+    </label>
+    <label for="webhook-secret-input" data-i18n="modal.wh.secret">Signing secret (optional)</label>
+    <div style="display:flex;gap:0.5rem;align-items:flex-start">
+      <input class="modal-input" type="text" id="webhook-secret-input" autocomplete="off" spellcheck="false"
+             data-i18n-ph="modal.wh.secret.ph" placeholder="At least 16 characters">
+      <button class="btn btn-secondary" type="button" id="btn-hook-secret-gen" data-i18n="modal.wh.secret.gen">Generate</button>
+    </div>
+    <div class="modal-text" style="margin-top:-0.5rem;font-size:0.8125rem" data-i18n="modal.wh.secret.desc">Each POST is signed with X-Wame-Signature (HMAC-SHA256). Copy it now: it is not shown again.</div>
+    <label class="check-item hidden" id="webhook-secret-remove-row" style="margin-bottom:1rem">
+      <input type="checkbox" id="webhook-secret-remove">
+      <div data-i18n="modal.wh.secret.remove">Remove the current secret</div>
+    </label>
     <div class="modal-actions">
       <button class="btn btn-secondary" id="btn-hook-cancel" data-i18n="btn.cancel">Cancel</button>
       <button class="btn btn-primary" id="btn-hook-create" data-i18n="modal.wh.save">Save</button>

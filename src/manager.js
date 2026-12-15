@@ -10,6 +10,7 @@ import path from 'path';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { dispatch } from './webhooks.js';
+import { classifyUpsert, buildMessageData } from './webhook-message.js';
 import { useSQLiteAuthState, clearAuthState, listStoredInstances } from './auth-state.js';
 import { cacheMessage, getCachedMessage, clearMessageCache } from './message-cache.js';
 import { clearNewsletters } from './newsletters.js';
@@ -153,7 +154,7 @@ export async function connectInstance(name) {
     }
   });
 
-  // ── Webhook: mensajes entrantes ──────────────────────────────
+  // ── Webhook: mensajes ──────────────────────────────
   sock.ev.on('messages.upsert', ({ messages, type: upsertType }) => {
     // Cachear siempre para los retries de getMessage: Baileys emite los mensajes
     // propios con type 'append', no 'notify'. Sin esto, un retry receipt del
@@ -164,40 +165,18 @@ export async function connectInstance(name) {
       }
     }
 
-    if (upsertType !== 'notify') return; // Webhook solo para mensajes nuevos, no historial
+    // Webhook: mensajes nuevos de otras personas y, para los webhooks con
+    // includeOwn, también los propios. Nunca historial.
+    const now = Date.now() / 1000;
     for (const msg of messages) {
-      if (msg.key.fromMe) continue; // Ignorar mensajes propios para webhook
-      const from = msg.key.remoteJid;
-      const pushName = msg.pushName || null;
-      const text = msg.message?.conversation
-        || msg.message?.extendedTextMessage?.text
-        || null;
-      const msgType = text ? 'text'
-        : msg.message?.imageMessage ? 'image'
-        : msg.message?.audioMessage ? 'audio'
-        : msg.message?.documentMessage ? 'document'
-        : msg.message?.videoMessage ? 'video'
-        : null;
-
-      if (!msgType) continue; // Ignorar reacciones, stickers, polls, etc.
-
-      // En grupos, `from` es el JID del grupo: el remitente real viene en
-      // key.participant. Se reenvía junto al teléfono ya resuelto para que el
-      // consumidor del webhook pueda identificar a la persona sin depender de
-      // pushName, que cada quien cambia a voluntad.
-      const participant = msg.key.participant || null;
-
-      dispatch(name, 'messages', {
-        from,
-        participant,
-        senderPhone: participant ? resolvePhone(sock, participant) : resolvePhone(sock, from),
-        pushName,
-        type: msgType,
-        text,
-        messageId: msg.key.id,
-        isGroup: from?.endsWith('@g.us') || false,
-        isNewsletter: from?.endsWith('@newsletter') || false,
-      });
+      const kind = classifyUpsert(msg, upsertType, now);
+      if (kind === 'skip') continue;
+      // Lo publicado en un canal (por la API) sigue la misma regla que lo que
+      // entra de canales: solo con NEWSLETTER_INBOUND.
+      if (kind === 'own' && !NEWSLETTER_INBOUND && msg.key.remoteJid?.endsWith('@newsletter')) continue;
+      const data = buildMessageData(msg, jid => resolvePhone(sock, jid));
+      if (!data) continue; // Ignorar reacciones, stickers, polls, etc.
+      dispatch(name, 'messages', data, { own: kind === 'own' });
     }
   });
 

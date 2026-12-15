@@ -470,7 +470,15 @@ curl -X POST http://localhost:3000/instances/sales/send \
   -d '{"to": "5215551234567", "type": "document", "url": "https://example.com/report.pdf", "filename": "report-jan-2025.pdf", "mimetype": "application/pdf"}'
 ```
 
-**Success:** `{ "ok": true }`
+**Success:**
+
+```json
+{ "ok": true, "messageId": "3EB0C767D26A1B2C3D4E" }
+```
+
+`messageId` is the WhatsApp ID of the sent message (since 1.9.0). It is the
+same `messageId` a webhook with `includeOwn: true` reports for that message,
+so you can match or deduplicate them.
 
 **Errors:**
 
@@ -722,7 +730,7 @@ curl -X POST "http://localhost:3000/instances/main/newsletters/12036309999999999
 ```
 
 ```json
-{ "ok": true }
+{ "ok": true, "messageId": "3EB0C767D26A1B2C3D4E" }
 ```
 
 Returns `403` when the account's role is not `ADMIN` or `OWNER`.
@@ -783,7 +791,7 @@ Webhooks let you receive real-time events from WhatsApp (incoming messages, grou
 
 | Event | Triggered when |
 |-------|----------------|
-| `messages` | A message is received (text, image, audio, document, video) |
+| `messages` | A message is received (text, image, audio, document, video). With `includeOwn: true`, also messages sent from this account |
 | `group.join` | Someone joins a group |
 | `group.leave` | Someone leaves a group |
 
@@ -802,11 +810,22 @@ Webhooks let you receive real-time events from WhatsApp (incoming messages, grou
     "type": "text",
     "text": "Hello!",
     "messageId": "ABCDEF123456",
+    "fromMe": false,
+    "messageTimestamp": "2025-01-15T10:29:58.000Z",
     "isGroup": false,
     "isNewsletter": false
   }
 }
 ```
+
+| Field | Description |
+|-------|-------------|
+| `timestamp` (envelope) | When WAME sent the webhook |
+| `data.messageTimestamp` | When the message was sent on WhatsApp (ISO 8601, UTC; `null` if WhatsApp did not report it). Since 1.9.0 |
+| `data.type` | `text`, `image`, `audio`, `document` or `video` |
+| `data.text` | Message text. For `image`, `video` and `document`, the caption (`null` if none). Since 1.9.0; earlier versions sent `null` for media |
+| `data.fromMe` | `true` for messages sent from this account (only with `includeOwn`). Since 1.9.0 |
+| `data.messageId` | WhatsApp message ID; stable across deliveries, use it to deduplicate |
 
 In groups, `from` is the group JID. `participant` carries the JID of whoever
 wrote the message (`null` in direct chats) and `senderPhone` the phone number
@@ -819,6 +838,81 @@ messages are dropped before this point otherwise. See
 
 Webhooks are fire-and-forget with a 5-second timeout per attempt.
 
+### Your own messages (`includeOwn`)
+
+Off by default. With `"includeOwn": true` on a webhook, WAME also delivers the
+messages written from this account — on the phone, on another linked device
+(WhatsApp Web/Desktop) or through this API — as ordinary `messages` events with
+`"fromMe": true`. In them, `from` is the chat the message was sent to (the
+recipient, or the group JID), and `senderPhone` is that chat's phone number.
+
+- Messages sent with `POST /send` (or the MCP tools) arrive too. Your
+  integration already knows them from the `messageId` in the send response:
+  deduplicate by `messageId`.
+- History is never delivered, nor the backlog WhatsApp replays when the
+  instance reconnects (own messages older than 2 minutes at that point are
+  skipped, the same way incoming messages received while offline are).
+- Posts to channels arrive only with `NEWSLETTER_INBOUND=true`.
+- Webhooks without `includeOwn` never receive `fromMe: true` events.
+
+### Signatures (`secret`)
+
+Set an optional `secret` (16–256 characters; a random 32-byte hex string is a
+good choice) when you create or update a webhook. Every POST to that webhook,
+including `POST /webhooks/test`, then carries two headers:
+
+| Header | Value |
+|--------|-------|
+| `X-Wame-Timestamp` | Unix time in seconds when the request was signed, e.g. `1765800000` |
+| `X-Wame-Signature` | `sha256=` + lowercase hex of `HMAC-SHA256(secret, "<X-Wame-Timestamp>.<raw body>")` |
+
+The signed string is the timestamp, a literal `.`, and the request body
+**exactly as received** (UTF-8 bytes, before any JSON parsing). To verify:
+
+1. Read the raw body.
+2. Reject if `X-Wame-Timestamp` is more than 5 minutes away from your clock
+   (replay protection).
+3. Compute the HMAC and compare it to the header in constant time.
+
+```js
+// Node.js (Express)
+import crypto from 'node:crypto';
+import express from 'express';
+
+const app = express();
+app.post('/webhook', express.raw({ type: 'application/json' }), (req, res) => {
+  const ts = req.get('X-Wame-Timestamp') || '';
+  const sig = req.get('X-Wame-Signature') || '';
+  const raw = req.body.toString('utf8');
+
+  if (!/^\d+$/.test(ts) || Math.abs(Date.now() / 1000 - Number(ts)) > 300) return res.sendStatus(401);
+  const expected = 'sha256=' + crypto.createHmac('sha256', process.env.WAME_WEBHOOK_SECRET)
+    .update(`${ts}.${raw}`).digest('hex');
+  const ok = sig.length === expected.length
+    && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
+  if (!ok) return res.sendStatus(401);
+
+  const event = JSON.parse(raw);
+  // ... handle event
+  res.sendStatus(200);
+});
+```
+
+```python
+# Python
+import hmac, hashlib, time
+
+def verify(secret: str, timestamp: str, signature: str, raw_body: bytes) -> bool:
+    if not timestamp.isdigit() or abs(time.time() - int(timestamp)) > 300:
+        return False
+    mac = hmac.new(secret.encode(), timestamp.encode() + b"." + raw_body, hashlib.sha256)
+    return hmac.compare_digest("sha256=" + mac.hexdigest(), signature)
+```
+
+The secret is stored on the server and never returned by the API: webhook
+objects show `"hasSecret": true` instead. Without a secret, requests carry no
+signature headers, as before 1.9.0.
+
 ---
 
 ### Register webhook
@@ -830,9 +924,18 @@ POST /instances/:name/webhooks
 ```json
 {
   "url": "https://your-server.com/webhook",
-  "events": ["messages"]
+  "events": ["messages"],
+  "includeOwn": true,
+  "secret": "9f2c4e7a1b0d8e6f3a5c7b9d1e2f4a6c"
 }
 ```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `url` | string | Yes | Endpoint that receives the POSTs |
+| `events` | string[] | Yes | Any of `messages`, `group.join`, `group.leave` |
+| `includeOwn` | boolean | No | Also deliver messages sent from this account (default `false`). See [Your own messages](#your-own-messages-includeown) |
+| `secret` | string | No | 16–256 characters. Signs every POST. See [Signatures](#signatures-secret) |
 
 **Response `201`:**
 
@@ -841,7 +944,9 @@ POST /instances/:name/webhooks
   "id": "550e8400-e29b-41d4-a716-446655440000",
   "url": "https://your-server.com/webhook",
   "events": ["messages"],
-  "createdAt": "2025-01-15T10:30:00.000Z"
+  "createdAt": "2025-01-15T10:30:00.000Z",
+  "includeOwn": true,
+  "hasSecret": true
 }
 ```
 
@@ -860,7 +965,9 @@ GET /instances/:name/webhooks
       "id": "550e8400-e29b-41d4-a716-446655440000",
       "url": "https://your-server.com/webhook",
       "events": ["messages"],
-      "createdAt": "2025-01-15T10:30:00.000Z"
+      "createdAt": "2025-01-15T10:30:00.000Z",
+      "includeOwn": false,
+      "hasSecret": false
     }
   ],
   "availableEvents": ["messages", "group.join", "group.leave"]
@@ -875,7 +982,12 @@ GET /instances/:name/webhooks
 PUT /instances/:name/webhooks/:id
 ```
 
-Replace the URL and/or events of an existing webhook.
+Replace the URL and/or events of an existing webhook. `url` and `events` are
+required; `includeOwn` and `secret` are optional:
+
+- `includeOwn` omitted keeps the current value; `true`/`false` sets it.
+- `secret` omitted keeps the current secret; a string replaces it (rotation);
+  `null` or `""` removes it.
 
 ```json
 {
@@ -884,7 +996,7 @@ Replace the URL and/or events of an existing webhook.
 }
 ```
 
-Returns the updated webhook object.
+Returns the updated webhook object (without the secret).
 
 ---
 
@@ -906,7 +1018,7 @@ DELETE /instances/:name/webhooks/:id
 POST /instances/:name/webhooks/test
 ```
 
-Fires a test `messages` payload to all registered webhooks for the instance and reports the result.
+Fires a test `messages` payload to all registered webhooks for the instance and reports the result. Webhooks with a `secret` receive it signed, so this is a quick way to check your verification code.
 
 ```json
 {
@@ -1248,3 +1360,4 @@ Note there is no `to` field — the destination is the JID in the path.
 | SSRF protection | Media URLs must be HTTP/HTTPS — `file://` and others are rejected |
 | Path traversal | Instance names validated to `[a-zA-Z0-9_-]` only |
 | Input validation | Phone format, message type whitelist, webhook URL and event validation |
+| Webhook signatures | Optional per-webhook `secret`: HMAC-SHA256 over `timestamp.body` in `X-Wame-Signature`, never returned by the API |

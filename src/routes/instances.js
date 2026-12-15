@@ -4,7 +4,7 @@ import { validateInstanceName, normalizeJid, validatePhoneOrJid } from '../utils
 import { requireOwnership, requireOwnershipOrClaim, sendLimiter } from '../utils/guards.js';
 import { connectInstance, getSocket, disconnectInstance, restartInstance } from '../manager.js';
 import { ServiceError, instanceStatus, sendToInstance, listGroups, listGroupParticipants, checkNumber } from '../services/instances.js';
-import { dispatch, listWebhooks } from '../webhooks.js';
+import { dispatch, loadWebhooksWithSecrets, webhookHeaders } from '../webhooks.js';
 import { removeInstanceOwner } from '../accounts.js';
 
 const router = Router();
@@ -37,8 +37,8 @@ router.get('/:name/status', requireApiKey, validateInstanceName, requireOwnershi
 // ── Enviar mensaje ──────────────────────────────────────────────
 router.post('/:name/send', requireApiKey, validateInstanceName, requireOwnership, sendLimiter, async (req, res) => {
   try {
-    await sendToInstance(req.params.name, req.body || {});
-    res.json({ ok: true });
+    const { messageId } = await sendToInstance(req.params.name, req.body || {});
+    res.json({ ok: true, messageId });
   } catch (err) {
     sendServiceError(res, err);
   }
@@ -74,7 +74,7 @@ router.post('/:name/check-number', requireApiKey, validateInstanceName, requireO
 // ── Test webhook: dispara payload de prueba y reporta resultado ─
 router.post('/:name/webhooks/test', requireApiKey, validateInstanceName, requireOwnership, async (req, res) => {
   const { name } = req.params;
-  const hooks = await listWebhooks(name);
+  const hooks = await loadWebhooksWithSecrets(name);
   if (!hooks.length) return res.status(404).json({ error: 'No hay webhooks registrados para esta instancia' });
 
   const results = await Promise.all(
@@ -83,12 +83,15 @@ router.post('/:name/webhooks/test', requireApiKey, validateInstanceName, require
         event: 'messages',
         instance: name,
         timestamp: new Date().toISOString(),
-        data: { from: 'test@s.whatsapp.net', pushName: 'Test', type: 'text', text: 'Mensaje de prueba', messageId: 'test-001', isGroup: false },
+        data: {
+          from: 'test@s.whatsapp.net', pushName: 'Test', type: 'text', text: 'Mensaje de prueba',
+          messageId: 'test-001', fromMe: false, messageTimestamp: new Date().toISOString(), isGroup: false,
+        },
       });
       try {
         const r = await fetch(hook.url, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: webhookHeaders(hook, payload),
           body: payload,
           signal: AbortSignal.timeout(7000),
         });

@@ -41,9 +41,9 @@ export async function sendToInstance(name, { to, type, ...payload }, { allowNews
   const sock = requireSocket(name, `Instancia "${name}" no conectada`);
 
   try {
-    await sendMessage(sock, jid, type, payload);
+    const sent = await sendMessage(sock, jid, type, payload);
     await logMessage({ instance: name, to: jid, type, status: 'ok' });
-    return { ok: true, to: jid };
+    return { ok: true, to: jid, messageId: sent?.key?.id ?? null };
   } catch (err) {
     await logMessage({ instance: name, to: jid, type, status: 'error', error: err.message });
     throw new ServiceError(500, err.message);

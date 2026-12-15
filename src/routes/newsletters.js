@@ -132,9 +132,9 @@ router.post(`${base}/:jid/send`, ...guards, validateNewsletterParam, sendLimiter
   }
 
   try {
-    await sendMessage(sock, jid, type, payload);
+    const sent = await sendMessage(sock, jid, type, payload);
     logMessage({ instance: name, to: jid, type, status: 'ok' });
-    res.json({ ok: true });
+    res.json({ ok: true, messageId: sent?.key?.id ?? null });
   } catch (err) {
     logMessage({ instance: name, to: jid, type, status: 'error', error: err.message });
     res.status(500).json({ error: err.message });
