@@ -7,8 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] — 2026-12-15
+
+Adds an MCP server so AI assistants can use WhatsApp through OAuth, and makes
+webhooks complete enough to sync a CRM: your own messages, signed deliveries,
+the real message time, captions, and the message ID of every send. Everything
+is opt-in or additive: existing webhooks keep working unchanged.
+
 ### Added
 
+- **Own messages in webhooks** (`includeOwn: true` on a webhook, off by
+  default). Messages written from this account (the phone, another linked
+  device or this API) are delivered as `messages` events with
+  `fromMe: true`; `from` is then the chat (the recipient). History and the
+  backlog replayed on reconnect are never delivered. Messages sent through the
+  API are delivered too: deduplicate by `messageId`.
+- **Signed webhooks** (optional `secret`, 16–256 characters). Each POST carries
+  `X-Wame-Timestamp` (Unix seconds) and
+  `X-Wame-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<raw body>">`.
+  The secret is never returned: webhook listings show `hasSecret` instead.
+  `POST /webhooks/test` signs its test payload as well. Without a secret the
+  request is exactly as before.
+- **`messageId` in send responses**: `POST /instances/:name/send` and
+  `POST /instances/:name/newsletters/:jid/send` now answer
+  `{ ok: true, messageId }`. The MCP `send_text`/`send_media` results include
+  it too.
+- **`messageTimestamp`** (ISO 8601) in `messages` webhook payloads: when the
+  message was sent on WhatsApp. The envelope `timestamp` is still the time of
+  the webhook delivery. Payloads also carry `fromMe` (`false` for incoming).
+- **Captions as text**: an image, video or document with a caption arrives
+  with the caption in `text` (`type` stays `image`/`video`/`document`).
+  Documents with a caption (`documentWithCaptionMessage`), previously dropped,
+  are now delivered.
+- The panel's webhook dialog has "Include my own messages" and an optional
+  signing secret with a generator; the list marks webhooks as `own`/`signed`.
 - **Per-account AI apps switch** in Connected apps. Turning it off blocks every
   MCP token, code exchange, refresh and new consent for that account at once,
   without deleting authorizations; turning it back on restores them (refresh
@@ -50,6 +82,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sending, status, groups and number checks moved to `src/services/instances.js`,
   shared by the REST routes and the MCP tools. REST responses are unchanged.
 - Deleting an instance also removes it from every MCP authorization.
+- Webhook objects returned by the API include `includeOwn` and `hasSecret`.
+- The panel's test webhook payload includes `fromMe` and `messageTimestamp`.
 
 ## [1.8.0] — 2026-11-07
 
@@ -528,6 +562,14 @@ Initial release.
 - Dependency update checker, security hardening and rate limiting.
 - Automatic phone-number normalization to JID format.
 
+[Unreleased]: https://github.com/jacomv/wame/compare/v1.9.0...HEAD
+[1.9.0]: https://github.com/jacomv/wame/compare/v1.8.0...v1.9.0
+[1.8.0]: https://github.com/jacomv/wame/compare/v1.7.0...v1.8.0
+[1.7.0]: https://github.com/jacomv/wame/compare/v1.6.0...v1.7.0
+[1.6.0]: https://github.com/jacomv/wame/compare/v1.5.0...v1.6.0
+[1.5.0]: https://github.com/jacomv/wame/compare/v1.4.0...v1.5.0
+[1.4.0]: https://github.com/jacomv/wame/compare/v1.3.0...v1.4.0
+[1.3.0]: https://github.com/jacomv/wame/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/Jacobisaldana/wame/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Jacobisaldana/wame/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/Jacobisaldana/wame/compare/v1.0.1...v1.0.2
