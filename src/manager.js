@@ -9,11 +9,12 @@ import { mkdir } from 'fs/promises';
 import path from 'path';
 import pino from 'pino';
 import QRCode from 'qrcode';
-import { dispatch } from './webhooks.js';
+import { dispatch, hasWebhookTargets } from './webhooks.js';
 import { classifyUpsert, buildMessageData } from './webhook-message.js';
 import { useSQLiteAuthState, clearAuthState, listStoredInstances } from './auth-state.js';
 import { cacheMessage, getCachedMessage, clearMessageCache } from './message-cache.js';
 import { clearNewsletters } from './newsletters.js';
+import { saveMediaRef, clearMediaRefs } from './media-refs.js';
 import { recordRetry, clearRetryLog } from './retry-log.js';
 import { resolvePhone, resolveParticipant } from './phone.js';
 
@@ -267,9 +268,15 @@ async function createSocket(name) {
       const own = kind === 'own';
       // Resolver el teléfono puede consultar el almacén LID (async): cada
       // mensaje se procesa por su cuenta, sin frenar a los demás.
-      buildMessageData(msg, (jid, alt) => resolvePhone(sock, jid, alt))
-        .then((data) => {
+      buildMessageData(msg, (jid, alt) => resolvePhone(sock, jid, alt), { instance: name })
+        .then(async (data) => {
           if (!data) return; // Ignorar reacciones, stickers, polls, etc.
+          // Medio: guardar la referencia ANTES de avisar, para que el receptor
+          // pueda descargarlo en cuanto llegue el webhook. Solo si algún
+          // webhook lo va a recibir (sin webhooks no hay a quién darle la ruta).
+          if (data.media && await hasWebhookTargets(name, 'messages', { own })) {
+            saveMediaRef(name, msg);
+          }
           return dispatch(name, 'messages', data, { own });
         })
         .catch((err) => console.error(`[${name}] Error preparando webhook de mensaje: ${err.message}`));
@@ -333,6 +340,7 @@ export async function disconnectInstance(name) {
   reconnectAttempts.delete(name);
   replacedCount.delete(name);
   clearMessageCache(name);
+  clearMediaRefs(name);
   clearAuthState(name);
   clearNewsletters(name);
   clearRetryLog(name);

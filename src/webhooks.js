@@ -198,9 +198,18 @@ export async function deliverWebhook(hook, event, payload, {
 // own: el evento es un mensaje propio; solo va a los webhooks con includeOwn.
 // Resuelve en cuanto se calculan los destinos: la entrega (y sus reintentos)
 // sigue en segundo plano y no bloquea el procesamiento de mensajes.
-export async function dispatch(instance, event, data, { own = false } = {}) {
+async function targetsFor(instance, event, own) {
   const hooks = await load(instance);
-  const targets = hooks.filter(h => h.events.includes(event) && (!own || h.includeOwn));
+  return hooks.filter(h => h.events.includes(event) && (!own || h.includeOwn));
+}
+
+/** ¿Algún webhook recibiría este evento? (para guardar solo lo que alguien verá) */
+export async function hasWebhookTargets(instance, event, { own = false } = {}) {
+  return (await targetsFor(instance, event, own)).length > 0;
+}
+
+export async function dispatch(instance, event, data, { own = false } = {}) {
+  const targets = await targetsFor(instance, event, own);
   if (!targets.length) return;
 
   const payload = JSON.stringify({

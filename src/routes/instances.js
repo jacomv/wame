@@ -6,6 +6,7 @@ import { connectInstance, getSocket, disconnectInstance, restartInstance } from 
 import { ServiceError, instanceStatus, sendToInstance, listGroups, listGroupParticipants, checkNumber } from '../services/instances.js';
 import { dispatch, loadWebhooksWithSecrets, webhookHeaders } from '../webhooks.js';
 import { removeInstanceOwner } from '../accounts.js';
+import { openMediaDownload, downloadFileName, contentDisposition } from '../services/media.js';
 
 const router = Router();
 
@@ -85,7 +86,7 @@ router.post('/:name/webhooks/test', requireApiKey, validateInstanceName, require
         timestamp: new Date().toISOString(),
         data: {
           from: 'test@s.whatsapp.net', pushName: 'Test', type: 'text', text: 'Mensaje de prueba',
-          messageId: 'test-001', fromMe: false, messageTimestamp: new Date().toISOString(), isGroup: false,
+          messageId: 'test-001', fromMe: false, messageTimestamp: new Date().toISOString(), isGroup: false, media: null,
         },
       });
       try {
@@ -103,6 +104,39 @@ router.post('/:name/webhooks/test', requireApiKey, validateInstanceName, require
     })
   );
   res.json({ results });
+});
+
+// ── Descargar el medio de un mensaje recibido ──────────────────
+// Solo mensajes cuyo webhook `messages` traía `media.downloadPath`. El archivo
+// se baja de WhatsApp en el momento y se reenvía en stream (no se guarda).
+const MESSAGE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+router.get('/:name/messages/:messageId/media', requireApiKey, validateInstanceName, requireOwnership, async (req, res) => {
+  const { name, messageId } = req.params;
+  if (!MESSAGE_ID_RE.test(messageId)) return res.status(400).json({ error: 'messageId inválido' });
+
+  let media;
+  try {
+    media = await openMediaDownload(name, messageId, { sock: getSocket(name) });
+  } catch (err) {
+    return sendServiceError(res, err);
+  }
+
+  res.setHeader('Content-Type', media.mimetype);
+  res.setHeader('Content-Disposition', contentDisposition(downloadFileName(media.fileName, media.mimetype, messageId)));
+  if (media.fileLength !== null) res.setHeader('Content-Length', String(media.fileLength));
+  res.setHeader('Cache-Control', 'private, no-store');
+
+  // Si el cliente corta, se deja de bajar de WhatsApp.
+  res.on('close', () => { if (!res.writableFinished) media.source.destroy(); });
+  media.stream.on('error', (err) => {
+    console.error(`[${name}] Error descargando el medio ${messageId}: ${err.message}`);
+    if (res.headersSent) return res.destroy(err);
+    for (const h of ['Content-Type', 'Content-Disposition', 'Content-Length']) res.removeHeader(h);
+    if (err instanceof ServiceError) return sendServiceError(res, err);
+    res.status(502).json({ error: `No se pudo descargar el archivo de WhatsApp: ${err.message}` });
+  });
+  media.stream.pipe(res);
 });
 
 // ── Reiniciar instancia (sin borrar sesión) ─────────────────────

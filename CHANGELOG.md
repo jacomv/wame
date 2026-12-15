@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0] — 2026-12-15
+
+Received photos, voice notes, audio, videos and documents can now be
+downloaded, so a CRM fed by the `messages` webhook can attach the actual file
+instead of showing "[image]". WAME stores only a small reference, never the
+file. Everything is additive: existing payload fields, webhooks and sending by
+URL are unchanged.
+
+### Added
+
+- **`media`** in `messages` webhook payloads: `{ mimetype, fileName, fileLength,
+  seconds?, isVoiceNote?, downloadPath }` for `image`, `audio`, `video` and
+  `document` messages (incoming and own); `null` for text.
+- **`GET /instances/:name/messages/:messageId/media`**: downloads the file from
+  WhatsApp on demand, decrypts it and streams it back with `Content-Type`,
+  `Content-Disposition` and `Content-Length`. Same auth as other instance
+  endpoints. If WhatsApp has dropped the file, WAME asks the phone to re-upload
+  it once (30 s max). Errors: `404` (no or expired reference), `410` (gone),
+  `413` (too large), `502` (download failed), `503` (gone and instance offline).
+- Media references are stored in SQLite (`media_refs`, ~1 KB each) only for
+  messages delivered to at least one webhook, saved before the webhook is sent,
+  and purged after `MEDIA_REF_TTL_HOURS` (default 168 = 7 days). They are
+  removed when the instance is deleted.
+- `MEDIA_DOWNLOAD_MAX_MB` (default 100): largest file the endpoint serves.
+
 ## [1.9.1] — 2026-12-15
 
 Fixes found while syncing a CRM through the `messages` webhook: contacts that
@@ -606,7 +631,8 @@ Initial release.
 - Dependency update checker, security hardening and rate limiting.
 - Automatic phone-number normalization to JID format.
 
-[Unreleased]: https://github.com/jacomv/wame/compare/v1.9.1...HEAD
+[Unreleased]: https://github.com/jacomv/wame/compare/v1.10.0...HEAD
+[1.10.0]: https://github.com/jacomv/wame/compare/v1.9.1...v1.10.0
 [1.9.1]: https://github.com/jacomv/wame/compare/v1.9.0...v1.9.1
 [1.9.0]: https://github.com/jacomv/wame/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/jacomv/wame/compare/v1.7.0...v1.8.0
