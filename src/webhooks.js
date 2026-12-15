@@ -4,7 +4,11 @@ import { randomUUID, createHmac } from 'crypto';
 
 const WEBHOOKS_DIR = process.env.WEBHOOKS_DIR || './data/webhooks';
 const VALID_EVENTS = new Set(['messages', 'group.join', 'group.leave']);
-const DISPATCH_TIMEOUT = 5_000;
+// Tiempo máximo de cada intento. 10 s: un receptor en arranque en frío (p. ej.
+// una función serverless) puede tardar más de 5 s en el primer aviso.
+const DISPATCH_TIMEOUT = 10_000;
+// Esperas antes de cada reintento (errores de red, timeouts, 5xx y 429).
+const RETRY_DELAYS_MS = [2_000, 10_000, 30_000];
 
 // Cache en memoria: instance → [ { id, url, events, createdAt, includeOwn?, secret? } ]
 const store = new Map();
@@ -137,8 +141,63 @@ export function webhookHeaders(hook, body, now = Date.now()) {
   return headers;
 }
 
+// ── Entrega con reintentos ──────────────────────────────────────
+/** ¿Vale la pena reintentar esta respuesta? 5xx y 429 sí; el resto (2xx, 3xx, 4xx) no. */
+export function isRetryableStatus(status) {
+  return status === 429 || (status >= 500 && status <= 599);
+}
+
+const wait = (ms) => new Promise(r => setTimeout(r, ms));
+
+/**
+ * Envía un evento a un webhook, reintentando ante errores de red, timeouts y
+ * respuestas 5xx/429 con espera creciente. Los 4xx no se reintentan. Cada
+ * intento recalcula X-Wame-Timestamp y la firma (el cuerpo es el mismo, así
+ * que el receptor puede deduplicar por data.messageId).
+ * Devuelve { ok, attempts, status?, error? }; nunca lanza.
+ */
+export async function deliverWebhook(hook, event, payload, {
+  delays = RETRY_DELAYS_MS,
+  timeoutMs = DISPATCH_TIMEOUT,
+  sleep = wait,
+} = {}) {
+  const total = delays.length + 1;
+  for (let attempt = 1; ; attempt++) {
+    let problem;
+    let status;
+    try {
+      const res = await fetch(hook.url, {
+        method: 'POST',
+        headers: webhookHeaders(hook, payload),
+        body: payload,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      status = res.status;
+      res.body?.cancel?.().catch(() => {}); // no nos interesa el cuerpo
+      if (res.ok) return { ok: true, attempts: attempt, status };
+      if (!isRetryableStatus(status)) {
+        console.error(`[webhooks] ${event} a ${hook.url}: HTTP ${status}; no se reintenta`);
+        return { ok: false, attempts: attempt, status };
+      }
+      problem = `HTTP ${status}`;
+    } catch (err) {
+      problem = err.name === 'TimeoutError' ? `timeout de ${timeoutMs / 1000}s` : err.message;
+    }
+
+    if (attempt >= total) {
+      console.error(`[webhooks] ${event} a ${hook.url}: se abandona tras ${attempt} intentos (último: ${problem})`);
+      return { ok: false, attempts: attempt, status, error: problem };
+    }
+    const delay = delays[attempt - 1];
+    console.warn(`[webhooks] ${event} a ${hook.url}: intento ${attempt}/${total} falló (${problem}); reintento en ${delay / 1000}s`);
+    await sleep(delay);
+  }
+}
+
 // ── Dispatch (fire-and-forget) ──────────────────────────────────
 // own: el evento es un mensaje propio; solo va a los webhooks con includeOwn.
+// Resuelve en cuanto se calculan los destinos: la entrega (y sus reintentos)
+// sigue en segundo plano y no bloquea el procesamiento de mensajes.
 export async function dispatch(instance, event, data, { own = false } = {}) {
   const hooks = await load(instance);
   const targets = hooks.filter(h => h.events.includes(event) && (!own || h.includeOwn));
@@ -152,12 +211,7 @@ export async function dispatch(instance, event, data, { own = false } = {}) {
   });
 
   for (const hook of targets) {
-    fetch(hook.url, {
-      method: 'POST',
-      headers: webhookHeaders(hook, payload),
-      body: payload,
-      signal: AbortSignal.timeout(DISPATCH_TIMEOUT),
-    }).catch(err => {
+    deliverWebhook(hook, event, payload).catch(err => {
       console.error(`[webhooks] Error dispatching ${event} to ${hook.url}: ${err.message}`);
     });
   }
