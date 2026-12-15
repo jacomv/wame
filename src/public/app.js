@@ -348,7 +348,7 @@ function buildWebhooksList(name) {
   return `<div class="webhook-list">${hooks.map(h => `
     <div class="webhook-row">
       <span class="webhook-row-url" title="${escHtml(h.url)}">${escHtml(h.url)}</span>
-      <div class="webhook-row-events">${h.events.map(e => `<span class="event-tag">${e}</span>`).join('')}</div>
+      <div class="webhook-row-events">${h.events.map(e => `<span class="event-tag">${e}</span>`).join('')}${h.includeOwn ? `<span class="event-tag">${t('detail.webhooks.own')}</span>` : ''}${h.hasSecret ? `<span class="event-tag">${t('detail.webhooks.signed')}</span>` : ''}</div>
       <button class="webhook-row-edit" data-action="edit-hook" data-name="${escHtml(name)}" data-hook-id="${h.id}" title="Edit">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
       </button>
@@ -380,6 +380,12 @@ function openWebhookModal(name, hook = null) {
   document.querySelectorAll('#modal-webhook .checks-group input').forEach(cb => {
     cb.checked = hook ? hook.events.includes(cb.value) : cb.value === 'messages';
   });
+  document.getElementById('webhook-include-own').checked = Boolean(hook?.includeOwn);
+  const secretInput = document.getElementById('webhook-secret-input');
+  secretInput.value = '';
+  secretInput.placeholder = hook?.hasSecret ? t('modal.wh.secret.keep') : t('modal.wh.secret.ph');
+  document.getElementById('webhook-secret-remove').checked = false;
+  document.getElementById('webhook-secret-remove-row').classList.toggle('hidden', !hook?.hasSecret);
   document.querySelector('#modal-webhook .modal-title').textContent =
     hook ? t('modal.wh.title.edit') : t('modal.wh.title');
   document.getElementById('modal-webhook').classList.remove('hidden');
@@ -393,17 +399,26 @@ async function createWebhook() {
   const editId = document.getElementById('webhook-edit-id').value;
   const url    = document.getElementById('webhook-url-input').value.trim();
   const events = Array.from(document.querySelectorAll('#modal-webhook .checks-group input:checked')).map(cb => cb.value);
+  const includeOwn   = document.getElementById('webhook-include-own').checked;
+  const secret       = document.getElementById('webhook-secret-input').value.trim();
+  const removeSecret = document.getElementById('webhook-secret-remove').checked;
 
   if (!url)          { toast('err', t('val.enter_url'));    return; }
   if (!events.length){ toast('err', t('val.select_event')); return; }
+  if (secret && secret.length < 16) { toast('err', t('val.secret_short')); return; }
+
+  // Sin secret escrito, al editar se conserva el que había (el servidor no lo devuelve).
+  const body = { url, events, includeOwn };
+  if (secret) body.secret = secret;
+  else if (editId && removeSecret) body.secret = null;
 
   closeWebhookModal();
   try {
     if (editId) {
-      await api('PUT', `/instances/${name}/webhooks/${editId}`, { url, events });
+      await api('PUT', `/instances/${name}/webhooks/${editId}`, body);
       toast('ok', t('toast.webhook.updated'));
     } else {
-      await api('POST', `/instances/${name}/webhooks`, { url, events });
+      await api('POST', `/instances/${name}/webhooks`, body);
       toast('ok', t('toast.webhook.added'));
     }
     await fetchWebhooks(name);
@@ -767,6 +782,11 @@ document.addEventListener('DOMContentLoaded', () => {
   // Webhook modal
   document.getElementById('btn-hook-cancel').addEventListener('click', closeWebhookModal);
   document.getElementById('btn-hook-create').addEventListener('click', createWebhook);
+  document.getElementById('btn-hook-secret-gen').addEventListener('click', () => {
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    document.getElementById('webhook-secret-input').value = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+    document.getElementById('webhook-secret-remove').checked = false;
+  });
   document.getElementById('webhook-url-input').addEventListener('keydown', e => { if (e.key === 'Enter') createWebhook(); });
   document.getElementById('modal-webhook').addEventListener('click', e => {
     if (e.target === document.getElementById('modal-webhook')) closeWebhookModal();

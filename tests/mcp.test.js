@@ -594,7 +594,7 @@ describe('compatibilidad y separación de credenciales', () => {
     sent.length = 0;
     const ok = await postJson('/instances/ventas/send', { to: '573001112233', type: 'text', text: 'hola' }, { 'x-api-key': key });
     expect(ok.status).toBe(200);
-    expect(await ok.json()).toEqual({ ok: true });
+    expect(await ok.json()).toEqual({ ok: true, messageId: 'X' });
     const missing = await postJson('/instances/ventas/send', { to: '573001112233' }, { 'x-api-key': key });
     expect(missing.status).toBe(400);
     const badTo = await postJson('/instances/ventas/send', { to: 'abc', type: 'text', text: 'x' }, { 'x-api-key': key });

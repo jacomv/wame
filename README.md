@@ -126,6 +126,8 @@ curl -X POST http://localhost:3000/instances/my-number/send \
 
 Supports `text`, `image`, `video` (with GIF and round video-note modes), `audio` (with voice note mode), and `document`.
 
+Responds `{ "ok": true, "messageId": "3EB0…" }`. The `messageId` is the WhatsApp message ID, the same one the webhook reports for that message.
+
 ---
 
 ## Publish to a channel
@@ -178,6 +180,13 @@ WAME will POST to your URL with this payload:
 ```
 
 **Available events:** `messages`, `group.join`, `group.leave`
+
+Two optional settings per webhook:
+
+- `"includeOwn": true` also delivers the messages written from this account (the phone, another linked device or this API) with `"fromMe": true`. Off by default.
+- `"secret": "<16–256 chars>"` signs every POST: `X-Wame-Signature: sha256=<HMAC-SHA256 of "<X-Wame-Timestamp>.<raw body>">`. The secret is never returned by the API.
+
+`messages` payloads include `fromMe`, `messageTimestamp` (when the message was sent, ISO 8601) and, for images, videos and documents, the caption in `text`. Payload reference and a signature-verification example in [API_DOCS.md](./API_DOCS.md#webhooks).
 
 ---
 
