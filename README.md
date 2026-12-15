@@ -186,7 +186,7 @@ Two optional settings per webhook:
 - `"includeOwn": true` also delivers the messages written from this account (the phone, another linked device or this API) with `"fromMe": true`. Off by default.
 - `"secret": "<16–256 chars>"` signs every POST: `X-Wame-Signature: sha256=<HMAC-SHA256 of "<X-Wame-Timestamp>.<raw body>">`. The secret is never returned by the API.
 
-`messages` payloads include `fromMe`, `messageTimestamp` (when the message was sent, ISO 8601) and, for images, videos and documents, the caption in `text`. Payload reference and a signature-verification example in [API_DOCS.md](./API_DOCS.md#webhooks).
+`messages` payloads include `senderPhone` and `chatPhone` (the real phone number, also for contacts that arrive as `@lid`), `fromMe`, `messageTimestamp` (when the message was sent, ISO 8601) and, for images, videos and documents, the caption in `text`. Failed deliveries (network errors, timeouts, `5xx`, `429`) are retried after 2, 10 and 30 seconds. Payload reference and a signature-verification example in [API_DOCS.md](./API_DOCS.md#webhooks).
 
 ---
 

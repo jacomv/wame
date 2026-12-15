@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.1] — 2026-12-15
+
+Fixes found while syncing a CRM through the `messages` webhook: contacts that
+arrive with a LID had no phone number, one instance could end up with two
+sockets fighting each other, and a single slow webhook response lost the
+event. All changes are additive: existing payload fields keep their meaning.
+
+### Added
+
+- **`chatPhone`** in `messages` webhook payloads: the phone number (digits) of
+  the direct chat's contact, for incoming and own (`fromMe`) messages; `null`
+  in groups and channels.
+- **Webhook retries**: network errors, timeouts and `5xx`/`429` responses are
+  retried 3 times (after 2 s, 10 s and 30 s), each attempt with a fresh
+  `X-Wame-Timestamp` and signature. `4xx` responses are not retried. Each
+  retry and the final give-up are logged. Delivery stays asynchronous.
+- Instance status **`replaced`**: shown when another session with the same
+  credentials keeps taking over the connection (close reason 440).
+
+### Changed
+
+- Webhook timeout per attempt raised from 5 to 10 seconds.
+- After three consecutive 440 (connection replaced) closes, the instance stops
+  reconnecting instead of looping; `connect` or `restart` resumes it. A 440
+  after at least 2 minutes of stable connection starts the count again.
+
+### Fixed
+
+- **`senderPhone` was `null` for contacts identified by LID** (`…@lid`) in
+  direct chats and groups. It is now resolved from the message's alternate JID
+  (`remoteJidAlt` / `participantAlt`), Baileys' LID↔phone mapping store, and
+  finally the contact cache.
+- **`group.join` / `group.leave`** with Baileys 7, which delivers participants
+  as objects: the handler failed on them. `participants[].jid` is a string again
+  and `phone` is resolved, LIDs included.
+- **Duplicate sockets for one instance** (seen as a `440` loop after linking by
+  QR): `connect` while the instance was showing a QR, a `restart` whose old
+  socket closed late, or a manual `connect` during a scheduled reconnect could
+  each start a second socket. Now there is a single socket per instance:
+  `connect` returns the current state (`qr`, `connected`) or waits for the
+  socket being created, replaced sockets are closed and their events ignored
+  (no state changes, reconnects or duplicate webhooks), and pending reconnect
+  timers are cancelled before a new socket starts.
+
 ## [1.9.0] — 2026-12-15
 
 Adds an MCP server so AI assistants can use WhatsApp through OAuth, and makes
@@ -562,7 +606,8 @@ Initial release.
 - Dependency update checker, security hardening and rate limiting.
 - Automatic phone-number normalization to JID format.
 
-[Unreleased]: https://github.com/jacomv/wame/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/jacomv/wame/compare/v1.9.1...HEAD
+[1.9.1]: https://github.com/jacomv/wame/compare/v1.9.0...v1.9.1
 [1.9.0]: https://github.com/jacomv/wame/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/jacomv/wame/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/jacomv/wame/compare/v1.6.0...v1.7.0
