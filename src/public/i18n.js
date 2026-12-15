@@ -81,6 +81,7 @@ const TRANSLATIONS = {
     'status.connecting':       'Connecting…',
     'status.qr':               'Scan QR',
     'status.logged_out':       'Disconnected',
+    'status.replaced':         'Taken over by another session',
     'status.disconnected':     'Disconnected',
 
     // Instance detail
@@ -239,6 +240,7 @@ const TRANSLATIONS = {
     'status.connecting':       'Conectando…',
     'status.qr':               'Escanear QR',
     'status.logged_out':       'Desconectado',
+    'status.replaced':         'Otra sesión tomó el control',
     'status.disconnected':     'Desconectado',
 
     'detail.info':             'Información',

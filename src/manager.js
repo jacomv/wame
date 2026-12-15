@@ -15,6 +15,7 @@ import { useSQLiteAuthState, clearAuthState, listStoredInstances } from './auth-
 import { cacheMessage, getCachedMessage, clearMessageCache } from './message-cache.js';
 import { clearNewsletters } from './newsletters.js';
 import { recordRetry, clearRetryLog } from './retry-log.js';
+import { resolvePhone, resolveParticipant } from './phone.js';
 
 const SESSION_DIR = process.env.SESSION_DIR || './data/sessions';
 const QR_TIMEOUT_MS = 60_000; // Timeout para esperar QR/conexión
@@ -35,48 +36,113 @@ const logger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'silent' });
 const NEWSLETTER_INBOUND = process.env.NEWSLETTER_INBOUND === 'true';
 
 // Map de instancias activas: name → { sock, status, qr, phone, connectedAt }
+// Regla: UN solo socket vivo por instancia. El socket "actual" es el que está
+// en este mapa; cualquier otro (reemplazado por restart, por una reconexión o
+// por un logout) se retira con retireSocket() y sus eventos se ignoran.
 const instances = new Map();
-// Set para evitar reconexiones simultáneas
+// Instancias cuyo socket se está creando (la parte async previa a makeWASocket)
 const reconnecting = new Set();
 // Map de timers de reconexión pendientes para poder cancelarlos
 const reconnectTimers = new Map();
 // Contador de reintentos para backoff exponencial
 const reconnectAttempts = new Map();
+// Cierres consecutivos por 440 (connectionReplaced): otra sesión con las mismas
+// credenciales tomó el control. Reconectar sin límite hace que las dos se
+// expulsen mutuamente en bucle; tras REPLACED_MAX_RETRIES se deja de intentar.
+const replacedCount = new Map();
+const REPLACED_MAX_RETRIES = 2;
+// Una conexión que aguantó abierta este tiempo antes del 440 cuenta como sana:
+// el contador vuelve a empezar.
+const REPLACED_STABLE_MS = 120_000;
+// Sockets retirados: sus eventos (close al terminar, mensajes rezagados) no
+// deben tocar el estado ni disparar reconexiones.
+const retired = new WeakSet();
 
-// Resuelve un JID a número de teléfono.
-// @s.whatsapp.net → extrae el número directamente.
-// @lid → busca en el caché de contactos de Baileys el JID de teléfono asociado.
-// Retorna null si no se puede resolver (contacto no sincronizado aún).
-function resolvePhone(sock, jid) {
-  if (jid.endsWith('@s.whatsapp.net')) {
-    return jid.split('@')[0].split(':')[0];
+const RECONNECT_STEP_MS = 5_000;
+const RECONNECT_MAX_MS = 60_000;
+
+function cancelReconnect(name) {
+  const timer = reconnectTimers.get(name);
+  if (timer) {
+    clearTimeout(timer);
+    reconnectTimers.delete(name);
   }
-  if (jid.endsWith('@lid')) {
-    const contacts = sock.contacts || {};
-    for (const contact of Object.values(contacts)) {
-      if (contact.lid === jid) {
-        return contact.id?.split('@')[0]?.split(':')[0] ?? null;
-      }
-    }
-  }
+}
+
+/** Cierra el socket actual de la instancia (si lo hay) sin que dispare reconexión. */
+function retireSocket(name, { logout = false } = {}) {
+  cancelReconnect(name);
+  const sock = instances.get(name)?.sock;
+  if (!sock || retired.has(sock)) return null;
+  retired.add(sock);
+  if (logout) return sock.logout().catch(() => { try { sock.end(); } catch (_) {} });
+  try { sock.end(); } catch (_) {}
   return null;
 }
 
+function isCurrentSocket(name, sock) {
+  return !retired.has(sock) && instances.get(name)?.sock === sock;
+}
+
+// Espera a que la instancia muestre un QR, quede conectada o pase el tiempo.
+function waitForState(name) {
+  return new Promise((resolve) => {
+    let elapsed = 0;
+    const check = setInterval(() => {
+      elapsed += 300;
+      const inst = instances.get(name);
+
+      if (inst?.status === 'connected') {
+        clearInterval(check);
+        resolve({ status: 'connected' });
+      } else if (inst?.status === 'qr') {
+        clearInterval(check);
+        resolve({ status: 'qr', qr: inst.qr });
+      } else if (inst && !inst.sock && !reconnecting.has(name)) {
+        // logged_out / replaced: el socket ya no existe, no hay nada que esperar
+        clearInterval(check);
+        resolve({ status: inst.status });
+      } else if (elapsed >= QR_TIMEOUT_MS) {
+        clearInterval(check);
+        resolve({ status: 'timeout', error: 'Tiempo de espera agotado para QR/conexión' });
+      }
+    }, 300);
+  });
+}
+
 export async function connectInstance(name) {
-  // Si ya está conectada, no hacer nada
-  if (instances.has(name)) {
-    const inst = instances.get(name);
-    if (inst.status === 'connected') return { status: 'connected' };
+  const current = instances.get(name);
+  // Ya hay un socket vivo: devolver su estado, nunca crear otro.
+  if (current?.sock && !retired.has(current.sock)) {
+    if (current.status === 'connected') return { status: 'connected' };
+    if (current.status === 'qr') return { status: 'qr', qr: current.qr };
+    return waitForState(name); // 'connecting'
   }
-
-  // Evitar reconexiones simultáneas
-  if (reconnecting.has(name)) return { status: 'connecting' };
+  // Otro connect está creando el socket en este momento
+  if (reconnecting.has(name)) return waitForState(name);
+  // Tras un logout o un 440 solo se reconecta a mano: el contador empieza de nuevo.
+  if (current && !current.sock) replacedCount.delete(name);
   reconnecting.add(name);
+  // Un reintento programado queda sustituido por esta conexión
+  cancelReconnect(name);
 
+  try {
+    await createSocket(name);
+  } finally {
+    reconnecting.delete(name);
+  }
+  return waitForState(name);
+}
+
+async function createSocket(name) {
   const sessionPath = path.join(SESSION_DIR, name);
   await mkdir(sessionPath, { recursive: true });
   const { state, saveCreds } = await useSQLiteAuthState(name, sessionPath);
   const { version } = await fetchLatestBaileysVersion();
+
+  // Por si acaso (p. ej. un restart que llegó mientras tanto): el socket
+  // anterior se cierra antes de crear el nuevo.
+  retireSocket(name);
 
   const sock = makeWASocket({
     version,
@@ -113,41 +179,62 @@ export async function connectInstance(name) {
 
   sock.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect, qr } = update;
+    // Socket reemplazado o retirado: sus eventos ya no cuentan. Si sigue vivo
+    // (no debería), se cierra para que no compita con el actual.
+    if (!isCurrentSocket(name, sock)) {
+      if (connection !== 'close' && !retired.has(sock)) {
+        console.warn(`[${name}] Socket obsoleto seguía activo; cerrándolo`);
+        retired.add(sock);
+        try { sock.end(); } catch (_) {}
+      }
+      return;
+    }
     const inst = instances.get(name);
-    if (!inst) return; // Instancia fue eliminada mientras procesaba
 
     if (qr) {
       const qrImage = await QRCode.toDataURL(qr);
-      instances.set(name, { ...inst, status: 'qr', qr: qrImage });
-      reconnecting.delete(name);
+      if (!isCurrentSocket(name, sock)) return;
+      instances.set(name, { ...instances.get(name), status: 'qr', qr: qrImage });
       console.log(`[${name}] QR generado, esperando escaneo...`);
     }
 
     if (connection === 'open') {
       const phone = sock.user?.id?.split(':')[0] ?? null;
       instances.set(name, { ...inst, status: 'connected', qr: null, phone, connectedAt: new Date().toISOString() });
-      reconnecting.delete(name);
       reconnectAttempts.delete(name);
       console.log(`[${name}] Conectado como ${phone}`);
     }
 
     if (connection === 'close') {
       const reason = new Boom(lastDisconnect?.error)?.output?.statusCode;
-      const shouldReconnect = reason !== DisconnectReason.loggedOut;
+      retired.add(sock); // este socket ya terminó
+      let shouldReconnect = reason !== DisconnectReason.loggedOut;
+
+      if (reason === DisconnectReason.connectionReplaced) {
+        const stable = inst.connectedAt && Date.now() - Date.parse(inst.connectedAt) >= REPLACED_STABLE_MS;
+        const count = stable ? 1 : (replacedCount.get(name) ?? 0) + 1;
+        replacedCount.set(name, count);
+        if (count > REPLACED_MAX_RETRIES) shouldReconnect = false;
+      }
+
       console.log(`[${name}] Desconectado. Razón: ${reason}. Reconectar: ${shouldReconnect}`);
-      reconnecting.delete(name);
 
       if (shouldReconnect) {
         instances.delete(name);
         const attempts = (reconnectAttempts.get(name) ?? 0) + 1;
         reconnectAttempts.set(name, attempts);
-        const delay = Math.min(attempts * 5000, 60_000); // 5s, 10s, 15s... máx 60s
+        const delay = Math.min(attempts * RECONNECT_STEP_MS, RECONNECT_MAX_MS); // 5s, 10s, 15s... máx 60s
         console.log(`[${name}] Reintento #${attempts} en ${delay / 1000}s`);
+        cancelReconnect(name);
         const timer = setTimeout(() => {
           reconnectTimers.delete(name);
-          connectInstance(name);
+          connectInstance(name).catch((e) => console.error(`[${name}] Error al reconectar:`, e));
         }, delay);
         reconnectTimers.set(name, timer);
+      } else if (reason === DisconnectReason.connectionReplaced) {
+        reconnectAttempts.delete(name);
+        console.warn(`[${name}] Otra sesión con las mismas credenciales tomó el control (440) ${replacedCount.get(name)} veces seguidas. No se reconecta: usa connect o restart cuando la otra se haya cerrado.`);
+        instances.set(name, { sock: null, status: 'replaced', qr: null, phone: inst.phone, connectedAt: null });
       } else {
         instances.set(name, { sock: null, status: 'logged_out', qr: null, phone: null, connectedAt: null });
       }
@@ -165,6 +252,9 @@ export async function connectInstance(name) {
       }
     }
 
+    // Un socket obsoleto no entrega webhooks (serían duplicados).
+    if (!isCurrentSocket(name, sock)) return;
+
     // Webhook: mensajes nuevos de otras personas y, para los webhooks con
     // includeOwn, también los propios. Nunca historial.
     const now = Date.now() / 1000;
@@ -174,43 +264,29 @@ export async function connectInstance(name) {
       // Lo publicado en un canal (por la API) sigue la misma regla que lo que
       // entra de canales: solo con NEWSLETTER_INBOUND.
       if (kind === 'own' && !NEWSLETTER_INBOUND && msg.key.remoteJid?.endsWith('@newsletter')) continue;
-      const data = buildMessageData(msg, jid => resolvePhone(sock, jid));
-      if (!data) continue; // Ignorar reacciones, stickers, polls, etc.
-      dispatch(name, 'messages', data, { own: kind === 'own' });
+      const own = kind === 'own';
+      // Resolver el teléfono puede consultar el almacén LID (async): cada
+      // mensaje se procesa por su cuenta, sin frenar a los demás.
+      buildMessageData(msg, (jid, alt) => resolvePhone(sock, jid, alt))
+        .then((data) => {
+          if (!data) return; // Ignorar reacciones, stickers, polls, etc.
+          return dispatch(name, 'messages', data, { own });
+        })
+        .catch((err) => console.error(`[${name}] Error preparando webhook de mensaje: ${err.message}`));
     }
   });
 
   // ── Webhook: cambios de participantes en grupos ────────────
-  sock.ev.on('group-participants.update', ({ id, participants, action }) => {
-    const resolved = participants.map(jid => ({
-      jid,
-      phone: resolvePhone(sock, jid),
-    }));
-    if (action === 'add') {
-      dispatch(name, 'group.join', { groupId: id, participants: resolved });
-    } else if (action === 'remove') {
-      dispatch(name, 'group.leave', { groupId: id, participants: resolved });
+  sock.ev.on('group-participants.update', async ({ id, participants, action }) => {
+    if (!isCurrentSocket(name, sock)) return;
+    const event = action === 'add' ? 'group.join' : action === 'remove' ? 'group.leave' : null;
+    if (!event) return;
+    try {
+      const resolved = await Promise.all((participants || []).map(p => resolveParticipant(sock, p)));
+      await dispatch(name, event, { groupId: id, participants: resolved });
+    } catch (err) {
+      console.error(`[${name}] Error preparando webhook ${event}: ${err.message}`);
     }
-  });
-
-  return new Promise((resolve) => {
-    let elapsed = 0;
-    const check = setInterval(() => {
-      elapsed += 300;
-      const inst = instances.get(name);
-
-      if (inst?.status === 'connected') {
-        clearInterval(check);
-        resolve({ status: 'connected' });
-      } else if (inst?.status === 'qr') {
-        clearInterval(check);
-        resolve({ status: 'qr', qr: inst.qr });
-      } else if (elapsed >= QR_TIMEOUT_MS) {
-        clearInterval(check);
-        reconnecting.delete(name);
-        resolve({ status: 'timeout', error: 'Tiempo de espera agotado para QR/conexión' });
-      }
-    }, 300);
   });
 }
 
@@ -250,23 +326,12 @@ export async function disconnectInstance(name) {
   const inst = instances.get(name);
   if (!inst) return false;
 
-  // Cancelar reconexión pendiente si existe
-  const timer = reconnectTimers.get(name);
-  if (timer) {
-    clearTimeout(timer);
-    reconnectTimers.delete(name);
-  }
-
-  reconnecting.add(name); // bloquear reconexión automática durante el proceso
-  try {
-    if (inst.sock) await inst.sock.logout();
-  } catch (_) {
-    try { inst.sock?.end(); } catch (_) {}
-  }
+  // Cancela la reconexión pendiente y retira el socket: su close no reconecta.
+  await retireSocket(name, { logout: true });
 
   instances.delete(name);
-  reconnecting.delete(name);
   reconnectAttempts.delete(name);
+  replacedCount.delete(name);
   clearMessageCache(name);
   clearAuthState(name);
   clearNewsletters(name);
@@ -306,21 +371,13 @@ export async function restartInstance(name) {
   const inst = instances.get(name);
   if (!inst) return null;
 
-  // Cancelar reconexión pendiente si existe
-  const timer = reconnectTimers.get(name);
-  if (timer) {
-    clearTimeout(timer);
-    reconnectTimers.delete(name);
-  }
-
-  reconnecting.add(name); // bloquear reconexión automática
-  try {
-    if (inst.sock) inst.sock.end();
-  } catch (_) {}
+  // Cancela la reconexión pendiente y retira el socket: su close (que llega
+  // después) ya no reconecta ni pisa al socket nuevo.
+  retireSocket(name);
 
   instances.delete(name);
-  reconnecting.delete(name);
   reconnectAttempts.delete(name);
+  replacedCount.delete(name);
 
   // Reconectar con la sesión existente
   return connectInstance(name);
@@ -336,14 +393,13 @@ export async function shutdown() {
   }
 
   for (const [name, inst] of instances) {
-    try {
-      if (inst.sock) {
-        inst.sock.end();
-        console.log(`[manager] ${name} desconectado`);
-      }
-    } catch (_) {}
+    if (inst.sock) {
+      retireSocket(name);
+      console.log(`[manager] ${name} desconectado`);
+    }
   }
   instances.clear();
   reconnecting.clear();
   reconnectAttempts.clear();
+  replacedCount.clear();
 }
