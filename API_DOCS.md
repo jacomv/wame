@@ -299,7 +299,13 @@ Returns instances owned by the authenticated account. Admin key sees all instanc
 }
 ```
 
-**Possible statuses:** `connecting` `qr` `connected` `logged_out` `disconnected`
+**Possible statuses:** `connecting` `qr` `connected` `logged_out` `disconnected` `replaced`
+
+`replaced` (since 1.9.1): another session with the same credentials (for
+example, a second server running the same session) kept taking over the
+connection (WhatsApp close reason 440). WAME stops reconnecting after three
+takeovers in a row instead of fighting it in a loop. Stop the other session,
+then call `POST /instances/:name/connect` or `/restart`.
 
 ---
 
@@ -806,6 +812,7 @@ Webhooks let you receive real-time events from WhatsApp (incoming messages, grou
     "from": "5215551234567@s.whatsapp.net",
     "participant": null,
     "senderPhone": "5215551234567",
+    "chatPhone": "5215551234567",
     "pushName": "John",
     "type": "text",
     "text": "Hello!",
@@ -826,17 +833,36 @@ Webhooks let you receive real-time events from WhatsApp (incoming messages, grou
 | `data.text` | Message text. For `image`, `video` and `document`, the caption (`null` if none). Since 1.9.0; earlier versions sent `null` for media |
 | `data.fromMe` | `true` for messages sent from this account (only with `includeOwn`). Since 1.9.0 |
 | `data.messageId` | WhatsApp message ID; stable across deliveries, use it to deduplicate |
+| `data.senderPhone` | Phone number (digits only) of who wrote the message: in groups, the participant; in direct chats, the contact (for `fromMe` messages, the recipient). `null` if it cannot be resolved |
+| `data.chatPhone` | Phone number (digits only) of the direct chat's contact, for incoming and `fromMe` messages alike; `null` in groups and channels. Since 1.9.1 |
 
 In groups, `from` is the group JID. `participant` carries the JID of whoever
 wrote the message (`null` in direct chats) and `senderPhone` the phone number
-already resolved — including when the participant arrives as a `@lid` — which
-is the stable identifier for who spoke.
+already resolved, which is the stable identifier for who spoke.
+
+WhatsApp increasingly identifies contacts by a LID (`17927310987408@lid`, an
+opaque ID) instead of their number, so `from` or `participant` may be a `@lid`
+even in direct chats. Since 1.9.1, `senderPhone` and `chatPhone` still carry the
+real phone number: WAME takes it from the alternate JID WhatsApp sends with the
+message, then from its LID↔phone mapping store, then from the contact cache. If
+none knows it yet, the field is `null`; match contacts by `senderPhone` /
+`chatPhone`, not by `from`.
+
+`group.join` and `group.leave` payloads carry
+`{ "groupId": "...@g.us", "participants": [{ "jid": "...", "phone": "573001112233" }] }`,
+with `phone` resolved the same way (`null` if unknown).
 
 `isNewsletter` is always `false` unless `NEWSLETTER_INBOUND=true` — channel
 messages are dropped before this point otherwise. See
 [Receiving channel messages](#receiving-channel-messages).
 
-Webhooks are fire-and-forget with a 5-second timeout per attempt.
+Webhooks are delivered in the background with a 10-second timeout per attempt
+(5 seconds before 1.9.1). Network errors, timeouts and `5xx`/`429` responses are
+retried up to 3 times, after 2, 10 and 30 seconds; other responses (`2xx`, `3xx`,
+`4xx`) are final. Every attempt carries a fresh `X-Wame-Timestamp` and signature
+over the same body, so a receiver may see the same event twice if it processed
+it but answered too late: deduplicate by `data.messageId`. Answer quickly with
+`2xx` and process afterwards.
 
 ### Your own messages (`includeOwn`)
 
