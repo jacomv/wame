@@ -144,12 +144,13 @@ describe('messageTimestamp', () => {
     expect(toIsoTimestamp(0)).toBe(null);
   });
 
-  it('va en el payload junto a fromMe, conservando los campos de siempre', () => {
-    const data = buildMessageData(incoming({ messageTimestamp: 1765800000 }), jid => jid.split('@')[0]);
+  it('va en el payload junto a fromMe, conservando los campos de siempre', async () => {
+    const data = await buildMessageData(incoming({ messageTimestamp: 1765800000 }), jid => jid.split('@')[0]);
     expect(data).toEqual({
       from: '573001112233@s.whatsapp.net',
       participant: null,
       senderPhone: '573001112233',
+      chatPhone: '573001112233',
       pushName: 'Ana',
       type: 'text',
       text: 'hola',
@@ -181,11 +182,12 @@ describe('classifyUpsert', () => {
     expect(classifyUpsert(own({ messageTimestamp: undefined }), 'append', now)).toBe('skip');
   });
 
-  it('en un mensaje propio, from es el chat (destinatario)', () => {
-    const data = buildMessageData(own(), jid => jid.split('@')[0]);
+  it('en un mensaje propio, from es el chat (destinatario)', async () => {
+    const data = await buildMessageData(own(), jid => jid.split('@')[0]);
     expect(data.fromMe).toBe(true);
     expect(data.from).toBe('573004445566@s.whatsapp.net');
     expect(data.senderPhone).toBe('573004445566');
+    expect(data.chatPhone).toBe('573004445566');
   });
 });
 

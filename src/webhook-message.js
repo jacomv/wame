@@ -62,31 +62,48 @@ export function classifyUpsert(msg, upsertType, nowSeconds = Date.now() / 1000) 
 
 /**
  * Payload `data` del evento `messages`, o null si el mensaje no se entrega.
- * resolvePhone(jid) → teléfono o null. En mensajes propios `from` es el chat
- * (el destinatario), igual que remoteJid.
+ * resolvePhone(jid, altJid) → teléfono o null (puede ser async). altJid es el
+ * JID alterno que trae la clave (remoteJidAlt / participantAlt), con el que se
+ * resuelven los contactos que llegan con LID.
+ *
+ *  - chatPhone: teléfono del chat 1:1 (el contacto, también en mensajes
+ *    propios); null en grupos y canales.
+ *  - senderPhone: en grupos, el teléfono de quien escribió (participant); en
+ *    chats 1:1, el mismo chatPhone (como siempre: en mensajes propios es el
+ *    teléfono del destinatario).
  */
-export function buildMessageData(msg, resolvePhone) {
+export async function buildMessageData(msg, resolvePhone) {
   const { type, text } = extractContent(msg.message);
   if (!type) return null;
 
   const from = msg.key.remoteJid;
+  const isGroup = from?.endsWith('@g.us') || false;
+  const isNewsletter = from?.endsWith('@newsletter') || false;
   // En grupos, `from` es el JID del grupo: el remitente real viene en
   // key.participant. Se reenvía junto al teléfono ya resuelto para que el
   // consumidor del webhook pueda identificar a la persona sin depender de
   // pushName, que cada quien cambia a voluntad.
   const participant = msg.key.participant || null;
 
+  const chatPhone = isGroup || isNewsletter || !from
+    ? null
+    : (await resolvePhone(from, msg.key.remoteJidAlt)) ?? null;
+  const senderPhone = participant
+    ? (await resolvePhone(participant, msg.key.participantAlt)) ?? null
+    : (isGroup || isNewsletter ? null : chatPhone);
+
   return {
     from,
     participant,
-    senderPhone: participant ? resolvePhone(participant) : resolvePhone(from),
+    senderPhone,
+    chatPhone,
     pushName: msg.pushName || null,
     type,
     text,
     messageId: msg.key.id,
     fromMe: Boolean(msg.key.fromMe),
     messageTimestamp: toIsoTimestamp(msg.messageTimestamp),
-    isGroup: from?.endsWith('@g.us') || false,
-    isNewsletter: from?.endsWith('@newsletter') || false,
+    isGroup,
+    isNewsletter,
   };
 }
