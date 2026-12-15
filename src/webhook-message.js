@@ -1,5 +1,6 @@
 // Convierte un mensaje de Baileys (messages.upsert) en el payload del evento
 // `messages` del webhook. Separado de manager.js para poder probarlo sin socket.
+import { describeMedia } from './media-refs.js';
 
 // Los mensajes propios que envía este mismo socket (POST /send, MCP) llegan con
 // upsertType 'append' (emitOwnEvents). También llegan como 'append' los que
@@ -71,8 +72,11 @@ export function classifyUpsert(msg, upsertType, nowSeconds = Date.now() / 1000) 
  *  - senderPhone: en grupos, el teléfono de quien escribió (participant); en
  *    chats 1:1, el mismo chatPhone (como siempre: en mensajes propios es el
  *    teléfono del destinatario).
+ *  - media: { mimetype, fileName, fileLength, seconds?, isVoiceNote?,
+ *    downloadPath } en fotos, audios, videos y documentos; null en el resto.
+ *    Solo va si se pasa `instance` (manager.js lo pasa siempre).
  */
-export async function buildMessageData(msg, resolvePhone) {
+export async function buildMessageData(msg, resolvePhone, { instance } = {}) {
   const { type, text } = extractContent(msg.message);
   if (!type) return null;
 
@@ -105,5 +109,6 @@ export async function buildMessageData(msg, resolvePhone) {
     messageTimestamp: toIsoTimestamp(msg.messageTimestamp),
     isGroup,
     isNewsletter,
+    ...(instance ? { media: describeMedia(msg.message, instance, msg.key.id) } : {}),
   };
 }

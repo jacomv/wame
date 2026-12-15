@@ -820,7 +820,8 @@ Webhooks let you receive real-time events from WhatsApp (incoming messages, grou
     "fromMe": false,
     "messageTimestamp": "2025-01-15T10:29:58.000Z",
     "isGroup": false,
-    "isNewsletter": false
+    "isNewsletter": false,
+    "media": null
   }
 }
 ```
@@ -835,6 +836,7 @@ Webhooks let you receive real-time events from WhatsApp (incoming messages, grou
 | `data.messageId` | WhatsApp message ID; stable across deliveries, use it to deduplicate |
 | `data.senderPhone` | Phone number (digits only) of who wrote the message: in groups, the participant; in direct chats, the contact (for `fromMe` messages, the recipient). `null` if it cannot be resolved |
 | `data.chatPhone` | Phone number (digits only) of the direct chat's contact, for incoming and `fromMe` messages alike; `null` in groups and channels. Since 1.9.1 |
+| `data.media` | For `image`, `audio`, `video` and `document`: `{ mimetype, fileName, fileLength, seconds?, isVoiceNote?, downloadPath }`; `null` for text. See [Downloading received media](#downloading-received-media). Since 1.10.0 |
 
 In groups, `from` is the group JID. `participant` carries the JID of whoever
 wrote the message (`null` in direct chats) and `senderPhone` the phone number
@@ -863,6 +865,97 @@ retried up to 3 times, after 2, 10 and 30 seconds; other responses (`2xx`, `3xx`
 over the same body, so a receiver may see the same event twice if it processed
 it but answered too late: deduplicate by `data.messageId`. Answer quickly with
 `2xx` and process afterwards.
+
+### Downloading received media
+
+Since 1.10.0, a `messages` event for a photo, voice note, audio, video or
+document carries a `media` object, and the file can be downloaded with the API
+key for a limited time:
+
+```json
+"type": "audio",
+"text": null,
+"media": {
+  "mimetype": "audio/ogg; codecs=opus",
+  "fileName": null,
+  "fileLength": 18432,
+  "seconds": 7,
+  "isVoiceNote": true,
+  "downloadPath": "/instances/sales/messages/3A1B2C3D4E5F/media"
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `mimetype` | MIME type as WhatsApp reports it (may include parameters, e.g. `; codecs=opus`) |
+| `fileName` | Original name (documents); `null` for photos, audio and video |
+| `fileLength` | Size in bytes, `null` if unknown |
+| `seconds` | Duration, only for `audio` and `video` |
+| `isVoiceNote` | Only for `audio`: `true` for a voice note (PTT), `false` for an audio file |
+| `downloadPath` | Path of the download endpoint, relative to your WAME base URL |
+
+WAME does **not** store the file. When it delivers a media message to at least
+one webhook, it keeps only the reference WhatsApp needs to serve it again
+(media key, CDN path, MIME type, size — about 1 KB) for `MEDIA_REF_TTL_HOURS`
+(168 h = 7 days by default). The reference is saved before the webhook is sent,
+so you can download right away. Messages that no webhook receives (e.g. own
+messages without `includeOwn`) store nothing, and stickers, reactions and polls
+are not delivered at all.
+
+#### Download a received file
+
+```
+GET /instances/:name/messages/:messageId/media
+```
+
+**Auth:** API key (instance owner or admin), like every instance endpoint.
+
+WAME fetches the encrypted file from WhatsApp at that moment, decrypts it and
+streams it back (nothing is written to disk). Response headers:
+
+| Header | Value |
+|--------|-------|
+| `Content-Type` | The message's `mimetype` |
+| `Content-Disposition` | `attachment` with the original `fileName`, or `<messageId>.<ext>` derived from the MIME type (`filename*` carries non-ASCII names) |
+| `Content-Length` | `fileLength`, when known |
+
+If WhatsApp has already removed the file from its CDN (it usually keeps media
+for a couple of weeks, sometimes less), WAME asks the linked phone once to
+upload it again — waiting at most 30 seconds — and retries.
+
+| Status | Meaning |
+|--------|---------|
+| 200 | The file |
+| 400 | Malformed `messageId` |
+| 403 | The instance belongs to another account |
+| 404 | No reference: the message had no media, was not delivered to any webhook, or the reference expired |
+| 410 | WhatsApp no longer has the file and the re-upload failed or timed out |
+| 413 | Larger than `MEDIA_DOWNLOAD_MAX_MB` (100 MB by default) |
+| 502 | Any other failure downloading from WhatsApp |
+| 503 | WhatsApp no longer has the file and the instance is not connected to request the re-upload; retry later |
+
+Errors come back as JSON (`{ "error": "..." }`).
+
+```bash
+curl -fsS -H "x-api-key: YOUR_KEY" -OJ \
+  https://your-server.com/instances/sales/messages/3A1B2C3D4E5F/media
+```
+
+A CRM receiving the webhook can attach the file like this (Node.js 18+):
+
+```js
+async function onWhatsAppMessage({ instance, data }) {
+  if (!data.media) return saveMessage(data); // text: nothing to download
+  const res = await fetch(`${WAME_URL}${data.media.downloadPath}`, {
+    headers: { 'x-api-key': WAME_KEY },
+  });
+  if (res.status === 404 || res.status === 410) return saveMessage(data); // expired or gone
+  if (!res.ok) throw new Error(`WAME ${res.status}`); // 502/503: retry later
+  const file = Buffer.from(await res.arrayBuffer());
+  const name = data.media.fileName || `${data.messageId}`;
+  await saveMessage(data, { file, name, mimetype: data.media.mimetype });
+}
+```
 
 ### Your own messages (`includeOwn`)
 
@@ -1362,11 +1455,13 @@ Note there is no `to` field — the destination is the JID in the path.
 | `400` | Bad request — missing fields, invalid phone, unsupported type, malformed channel JID or invite code | Check `to`, `type`, and phone/JID format |
 | `401` | Unauthorized | Check the `x-api-key` header, the session cookie or credentials |
 | `403` | Forbidden — instance belongs to another account, or the account is not `ADMIN`/`OWNER` of the channel | Use your own instances; check `canPublish` before publishing |
-| `404` | Instance, webhook, or channel not found | Verify the name/ID; a channel must exist and be visible to this account |
+| `404` | Instance, webhook, or channel not found; or no media reference for that message (none, or expired) | Verify the name/ID; a channel must exist and be visible to this account |
 | `409` | Conflict — email already registered | Use `/auth/login` instead |
+| `410` | Received media no longer available on WhatsApp, even after asking the phone to re-upload it | Treat the file as lost |
+| `413` | Received media larger than `MEDIA_DOWNLOAD_MAX_MB` | Raise the limit if needed |
 | `429` | Rate limit exceeded | Back off and retry |
 | `500` | Internal server error — the body is a generic `{"error":"Error interno"}` | Check server logs |
-| `502` | WhatsApp rejected the channel lookup | Transient upstream failure — retry; if it persists, confirm the channel still exists |
+| `502` | WhatsApp rejected the channel lookup, or a media download from WhatsApp failed | Transient upstream failure — retry; if it persists, confirm the channel still exists |
 | `503` | Instance not connected | Reconnect with `/connect` |
 
 ---

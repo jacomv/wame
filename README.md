@@ -186,7 +186,7 @@ Two optional settings per webhook:
 - `"includeOwn": true` also delivers the messages written from this account (the phone, another linked device or this API) with `"fromMe": true`. Off by default.
 - `"secret": "<16–256 chars>"` signs every POST: `X-Wame-Signature: sha256=<HMAC-SHA256 of "<X-Wame-Timestamp>.<raw body>">`. The secret is never returned by the API.
 
-`messages` payloads include `senderPhone` and `chatPhone` (the real phone number, also for contacts that arrive as `@lid`), `fromMe`, `messageTimestamp` (when the message was sent, ISO 8601) and, for images, videos and documents, the caption in `text`. Failed deliveries (network errors, timeouts, `5xx`, `429`) are retried after 2, 10 and 30 seconds. Payload reference and a signature-verification example in [API_DOCS.md](./API_DOCS.md#webhooks).
+`messages` payloads include `senderPhone` and `chatPhone` (the real phone number, also for contacts that arrive as `@lid`), `fromMe`, `messageTimestamp` (when the message was sent, ISO 8601) and, for images, videos and documents, the caption in `text`. Photos, audio, video and documents also carry `media` (`mimetype`, `fileName`, `fileLength`, `seconds`, `isVoiceNote`, `downloadPath`): download the file with `GET /instances/:name/messages/:messageId/media` for up to 7 days; WAME keeps only the reference, never the file. Failed deliveries (network errors, timeouts, `5xx`, `429`) are retried after 2, 10 and 30 seconds. Payload reference and a signature-verification example in [API_DOCS.md](./API_DOCS.md#webhooks).
 
 ---
 
@@ -222,6 +222,7 @@ Sessions survive server restarts automatically.
 | `POST` | `/instances/:name/check-number` | Yes | Verify WhatsApp number |
 | `POST` | `/instances/:name/restart` | Yes | Restart without deleting session |
 | `GET` | `/instances/:name/profile-picture` | Yes | Get profile picture URL |
+| `GET` | `/instances/:name/messages/:messageId/media` | Yes | Download a received photo, audio, video or document |
 | `GET` | `/instances/:name/groups` | Yes | List groups |
 | `GET` | `/instances/:name/groups/:id/participants` | Yes | List group participants |
 | `POST` | `/instances/:name/newsletters` | Yes | Register a channel by JID or invite |
@@ -257,6 +258,8 @@ Full examples in [API_DOCS.md](./API_DOCS.md).
 | `PUBLIC_URL` | — | Public URL of this server; required with `MCP_ENABLED=true` (OAuth issuer, token audience `<PUBLIC_URL>/mcp`). |
 | `TRUST_PROXY` | `1` | Proxies trusted for `X-Forwarded-*` (Express `trust proxy`). Keep `1` behind Traefik/Nginx; set `false` if the port is exposed directly, otherwise clients can spoof their IP. |
 | `MSG_CACHE_TTL_HOURS` | `24` | How long a sent message is kept so it can be resent if the recipient fails to decrypt it. Lower it to reduce how long message content stays stored. |
+| `MEDIA_REF_TTL_HOURS` | `168` | How long the reference to a received photo, audio, video or document is kept so `GET /instances/:name/messages/:id/media` can download it. Only the reference (~1 KB) is stored, never the file. |
+| `MEDIA_DOWNLOAD_MAX_MB` | `100` | Largest received file the media download endpoint will serve (`413` above it). |
 | `UPDATE_CHECK` | `true` | Check GitHub for new WAME releases and npm for dependency updates. Set to `false` to make the install do no outbound calls. |
 | `NEWSLETTER_INBOUND` | `false` | Deliver channel (newsletter) messages to the `messages` webhook. Off by default: an account usually follows dozens of third-party channels and every post would fire the webhook. Publishing to channels works either way. |
 | `BAILEYS_LOG_LEVEL` | `silent` | Baileys log level (`silent`, `error`, `warn`, `info`, `debug`, `trace`). Raise it to `debug` for deeper diagnosis of messages stuck on "Waiting for this message". Noisy in production — the `[retry]` lines below are logged regardless. |
